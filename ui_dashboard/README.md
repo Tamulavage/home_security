@@ -5,6 +5,7 @@ A PyQt5-based desktop application for monitoring and controlling your Raspberry 
 ## Features
 
 - **Live Video Stream**: Display MJPEG video feed from the Pi camera
+- **Recorded Videos**: Browse saved motion recordings and play them in the dashboard
 - **Motion Detection**: Real-time motion detection indicator
 - **Environmental Monitoring**: Temperature and humidity readings
 - **Camera Control**: Start/stop the camera remotely
@@ -84,6 +85,7 @@ python main.py
 - **Settings Button**: Reconfigure server connection
 - **Refresh Button**: Force refresh of all status data
 - **Recording Button**: Disable motion-triggered recordings until re-enabled, or suppress the current motion period. When disabled, the button changes to "Enable Recording".
+- **Recorded Videos Button**: Browse saved motion recordings and play selected clips
 
 ## Configuration
 
@@ -111,6 +113,7 @@ Configuration is stored in:
    - Handles authentication via X-API-KEY header
    - Implements retry logic with exponential backoff
    - Manages MJPEG stream parsing
+   - Lists and downloads saved motion recordings
 
 2. **config.py**: Configuration management
    - Load/save settings from .env
@@ -141,6 +144,9 @@ Configuration is stored in:
 
 - `GET /status` → Full system status (temperature, humidity, motion, camera_enabled)
 - `GET /video_feed` → MJPEG video stream
+- `GET /recordings` → Saved motion recording history
+- `GET /recordings/<filename>` → Download a saved H.264 recording
+- `DELETE /recordings/<filename>` → Delete a saved H.264 recording
 - `POST /camera/start` → Enable camera
 - `POST /camera/stop` → Disable camera
 - `POST /recording/disable` → Disable motion-triggered recordings until re-enabled
@@ -150,6 +156,13 @@ Configuration is stored in:
 The recording control disables permanently when `{}` is sent to
 `/recording/disable`, or suppresses only the current motion period with
 `{"during_current_motion": true}`. Use `/recording/enable` to re-enable recording.
+Open **Recorded Videos** in the dashboard to refresh the history and play a
+saved clip. The dashboard uses its bundled FFmpeg binary to decode raw H.264
+recordings directly, avoiding dependence on the desktop's Qt video codecs.
+Select a recording and choose **Delete Selected** to remove it from the server;
+the dashboard asks for confirmation before deletion.
+Playback controls pause/resume, reverse from the current frame, toggle
+2× fast-forward, and seek with an `HH:MM:SS` timeline.
 
 ## Troubleshooting
 

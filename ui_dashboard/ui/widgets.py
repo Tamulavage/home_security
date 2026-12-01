@@ -10,7 +10,6 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtGui import QPixmap, QFont, QColor, QImage
 from PyQt5.QtCore import Qt, pyqtSignal, QThread
-from PyQt5.QtMultimediaWidgets import QVideoWidget
 from PIL import Image
 
 from .styles import (

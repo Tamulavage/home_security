@@ -5,7 +5,15 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from flask import Flask, Response, abort, jsonify, request
+from flask import (
+    Flask,
+    Response,
+    abort,
+    jsonify,
+    request,
+    send_from_directory,
+    url_for,
+)
 
 from config import Config
 from camera import CameraStream
@@ -28,6 +36,7 @@ recording_disabled_until = 0.0
 recording_disabled = False
 recording_suppressed_motion = False
 recording_active = False
+active_recording_path = None
 DEVICE_STORE_PATH = os.path.join(os.path.dirname(__file__), "devices.json")
 logger = logging.getLogger(__name__)
 
@@ -74,7 +83,7 @@ def _get_camera_stream():
 
 
 def _start_motion_recording():
-    global recording_active
+    global recording_active, active_recording_path
     with recording_operation_lock:
         with recording_lock:
             if (
@@ -92,12 +101,13 @@ def _start_motion_recording():
         output_path = Config.RECORDINGS_DIR / filename
         _get_camera_stream().start_recording(output_path)
         with recording_lock:
+            active_recording_path = output_path
             recording_active = True
         logger.info("Started motion recording: %s", output_path)
 
 
 def _stop_motion_recording():
-    global recording_active
+    global recording_active, active_recording_path
     with recording_operation_lock:
         with recording_lock:
             if not recording_active:
@@ -105,6 +115,7 @@ def _stop_motion_recording():
 
         _get_camera_stream().stop_recording()
         with recording_lock:
+            active_recording_path = None
             recording_active = False
         logger.info("Stopped motion recording")
 
@@ -174,6 +185,82 @@ def motion():
 def video_feed():
     _require_api_key()
     return Response(stream_frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.route("/recordings", methods=["GET"])
+@authenticated
+def recordings():
+    if not Config.RECORDINGS_DIR.exists():
+        return jsonify({"recordings": []})
+
+    recordings_with_mtime = []
+    for path in Config.RECORDINGS_DIR.iterdir():
+        if not (
+            path.is_file()
+            and path.name.startswith("motion_")
+            and path.suffix == ".h264"
+        ):
+            continue
+
+        stat = path.stat()
+        recordings_with_mtime.append((
+            stat.st_mtime,
+            {
+                "filename": path.name,
+                "size_bytes": stat.st_size,
+                "modified_at": datetime.fromtimestamp(
+                    stat.st_mtime, timezone.utc
+                ).isoformat(),
+                "url": url_for("recording_file", filename=path.name),
+            },
+        ))
+
+    recordings_with_mtime.sort(
+        key=lambda item: (item[0], item[1]["filename"]),
+        reverse=True,
+    )
+    return jsonify({
+        "recordings": [
+            recording for _, recording in recordings_with_mtime
+        ],
+    })
+
+
+@app.route("/recordings/<filename>", methods=["GET"])
+@authenticated
+def recording_file(filename):
+    if not filename.startswith("motion_") or not filename.endswith(".h264"):
+        abort(404)
+    return send_from_directory(
+        Config.RECORDINGS_DIR,
+        filename,
+        mimetype="video/h264",
+        conditional=True,
+    )
+
+
+@app.route("/recordings/<filename>", methods=["DELETE"])
+@authenticated
+def delete_recording(filename):
+    if (
+        not filename.startswith("motion_")
+        or not filename.endswith(".h264")
+        or "/" in filename
+        or "\\" in filename
+    ):
+        abort(404)
+
+    recording_path = Config.RECORDINGS_DIR / filename
+    with recording_operation_lock:
+        with recording_lock:
+            if active_recording_path == recording_path:
+                abort(409, description="Cannot delete a recording while it is active")
+
+        if not recording_path.is_file():
+            abort(404)
+        recording_path.unlink()
+
+    return jsonify({"deleted": True, "filename": filename})
 
 
 @app.route("/camera/start", methods=["POST"])
