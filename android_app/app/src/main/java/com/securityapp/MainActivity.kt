@@ -1,6 +1,7 @@
 package com.securityapp
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.util.Log
@@ -44,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var buttonDisconnect: MaterialButton
     private lateinit var buttonToggleCamera: MaterialButton
     private lateinit var buttonToggleRecording: MaterialButton
+    private lateinit var buttonViewRecordings: MaterialButton
     private lateinit var textTemperature: TextView
     private lateinit var textRecordingStatus: TextView
     private lateinit var textMotion: TextView
@@ -58,6 +60,7 @@ class MainActivity : AppCompatActivity() {
     private var isCameraOn: Boolean = true
     private var isRecordingActive: Boolean = false
     private var isRecordingDisabled: Boolean = false
+    private var isRecordingPaused: Boolean = false
     private var isStreaming: Boolean = false
     private var pollJob: Job? = null
 
@@ -74,6 +77,7 @@ class MainActivity : AppCompatActivity() {
         buttonDisconnect = findViewById(R.id.buttonDisconnect)
         buttonToggleCamera = findViewById(R.id.buttonToggleCamera)
         buttonToggleRecording = findViewById(R.id.buttonToggleRecording)
+        buttonViewRecordings = findViewById(R.id.buttonViewRecordings)
         textTemperature = findViewById(R.id.textTemperature)
         textRecordingStatus = findViewById(R.id.textRecordingStatus)
         textMotion = findViewById(R.id.textMotion)
@@ -115,6 +119,10 @@ class MainActivity : AppCompatActivity() {
             toggleRecording()
         }
 
+        buttonViewRecordings.setOnClickListener {
+            openRecordingsScreen()
+        }
+
         imageVideo.setOnClickListener {
             imageVideo.rotation = (imageVideo.rotation + 90f) % 360f
         }
@@ -130,6 +138,7 @@ class MainActivity : AppCompatActivity() {
             buttonDisconnect.visibility = View.GONE
             buttonToggleCamera.visibility = View.GONE
             buttonToggleRecording.visibility = View.GONE
+            buttonViewRecordings.visibility = View.GONE
             textTemperature.visibility = View.GONE
             textRecordingStatus.visibility = View.GONE
             textMotion.visibility = View.GONE
@@ -205,6 +214,7 @@ class MainActivity : AppCompatActivity() {
                             buttonDisconnect.visibility = View.VISIBLE
                             buttonToggleCamera.visibility = View.VISIBLE
                             buttonToggleRecording.visibility = View.VISIBLE
+                            buttonViewRecordings.visibility = View.VISIBLE
                             imageVideo.visibility = View.VISIBLE
                             startPolling()
                         }
@@ -217,6 +227,14 @@ class MainActivity : AppCompatActivity() {
                 response.close()
             }
         })
+    }
+
+    private fun openRecordingsScreen() {
+        val intent = Intent(this, RecordingsActivity::class.java).apply {
+            putExtra("piHost", piHost)
+            putExtra("apiKey", apiKey)
+        }
+        startActivity(intent)
     }
 
     private fun fetchMotion() {
@@ -271,14 +289,16 @@ class MainActivity : AppCompatActivity() {
                         val cameraEnabledStr = JsonUtils.getValueFromJson(body, "camera_enabled")
                         val recordingActiveStr = JsonUtils.getValueFromJson(body, "recording_active")
                         val recordingDisabledStr = JsonUtils.getValueFromJson(body, "recording_disabled")
+                        val recordingPausedStr = JsonUtils.getValueFromJson(body, "recording_paused")
 
                         isCameraOn = cameraEnabledStr == "true"
                         isRecordingActive = recordingActiveStr == "true"
                         isRecordingDisabled = recordingDisabledStr == "true"
+                        isRecordingPaused = recordingPausedStr == "true" || isRecordingDisabled
 
                         runOnUiThread {
                             buttonToggleCamera.text = if (isCameraOn) getString(R.string.camera_on) else getString(R.string.camera_off)
-                            buttonToggleRecording.text = if (isRecordingDisabled) getString(R.string.recording_turn_on) else getString(R.string.recording_turn_off)
+                            buttonToggleRecording.text = if (isRecordingPaused) getString(R.string.recording_turn_on) else getString(R.string.recording_turn_off)
                             textRecordingStatus.text = if (isRecordingActive) getString(R.string.recording_active_status) else getString(R.string.recording_inactive_status)
                             textRecordingStatus.visibility = View.VISIBLE
                         }
@@ -297,7 +317,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleRecording() {
-        val action = if (isRecordingDisabled) "enable" else "disable"
+        val action = if (isRecordingPaused) "enable" else "disable"
         val url = "http://$piHost:5000/recording/$action"
 
         val request = Request.Builder()

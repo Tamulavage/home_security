@@ -5,14 +5,17 @@ Main window for the security dashboard application.
 import threading
 import time
 import io
+import os
+import tempfile
 from datetime import datetime
 from typing import Optional
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
-    QDialog, QLabel, QGroupBox, QMessageBox, QStatusBar
+    QDialog, QLabel, QGroupBox, QMessageBox, QListWidget, QListWidgetItem,
+    QSlider
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QObject
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QFont, QImage, QPixmap
 
 from config import Config
 from api_client import (
@@ -24,6 +27,7 @@ from .widgets import (
     StatusLabel, CameraControlButton, SettingsPanel
 )
 from .styles import MAIN_STYLESHEET
+from media import count_video_frames, open_video_frames
 
 
 class APIWorker(QObject):
@@ -35,6 +39,12 @@ class APIWorker(QObject):
     connected = pyqtSignal(bool)
     recording_disabled = pyqtSignal(str)
     recording_control_finished = pyqtSignal()
+    recordings_updated = pyqtSignal(list)
+    recording_downloaded = pyqtSignal(str, str)
+    recording_deleted = pyqtSignal(str)
+    recordings_error = pyqtSignal(str)
+    recording_duration_updated = pyqtSignal(str, int)
+    recording_duration_error = pyqtSignal(str, str)
     
     def __init__(self, client: SecurityAppClient):
         super().__init__()
@@ -119,11 +129,560 @@ class APIWorker(QObject):
             self.error_occurred.emit(f"Recording control error: {e}")
         finally:
             self.recording_control_finished.emit()
+
+    def load_recordings(self):
+        """Load the server's saved motion recordings."""
+        try:
+            self.recordings_updated.emit(self.client.get_recordings())
+        except Exception as e:
+            self.recordings_error.emit(f"Failed to load recordings: {e}")
+
+    def download_recording(self, filename: str, destination: str):
+        """Download a saved recording without blocking the UI."""
+        try:
+            self.client.download_recording(filename, destination)
+            self.recording_downloaded.emit(filename, destination)
+        except Exception as e:
+            self.recordings_error.emit(f"Failed to download recording: {e}")
+
+    def delete_recording(self, filename: str):
+        """Delete a saved recording without blocking the UI."""
+        try:
+            self.client.delete_recording(filename)
+            self.recording_deleted.emit(filename)
+        except Exception as e:
+            self.recordings_error.emit(f"Failed to delete recording: {e}")
+
+    def count_recording_frames(self, path: str):
+        """Count frames without blocking the UI during playback."""
+        try:
+            self.recording_duration_updated.emit(path, count_video_frames(path))
+        except Exception as e:
+            self.recording_duration_error.emit(path, str(e))
     
     def stop(self):
         """Stop all operations."""
         self.running = False
         self.video_streaming = False
+
+
+class RecordingsDialog(QDialog):
+    """Browse and play saved motion recordings."""
+
+    def __init__(self, worker: APIWorker, parent=None):
+        super().__init__(parent)
+        self.worker = worker
+        self._busy = False
+        self._downloading = False
+        self._downloaded_files = {}
+        self._frame_iterator = None
+        self._frame_size = None
+        self._frame_interval_ms = 40
+        self._frame_index = -1
+        self._frame_rate = 0.0
+        self._frame_count = 0
+        self._updating_seek_slider = False
+        self._playback_direction = 1
+        self._playback_speed = 1
+        self._current_video_path = None
+        self._recording_count_threads = []
+        self._temp_dir = tempfile.TemporaryDirectory(
+            prefix="security-dashboard-recordings-"
+        )
+
+        self.setWindowTitle("Recorded Videos")
+        self.resize(1000, 620)
+
+        layout = QVBoxLayout(self)
+        content_layout = QHBoxLayout()
+        self.recording_list = QListWidget()
+        self.recording_list.currentItemChanged.connect(
+            self._on_selection_changed
+        )
+        self.recording_list.itemDoubleClicked.connect(
+            lambda _item: self._play_selected()
+        )
+        content_layout.addWidget(self.recording_list, 1)
+
+        self.video_widget = QLabel("Select a recording to play")
+        self.video_widget.setAlignment(Qt.AlignCenter)
+        self.video_widget.setStyleSheet("background-color: black; color: white;")
+        self.video_widget.setMinimumSize(640, 360)
+        content_layout.addWidget(self.video_widget, 3)
+        layout.addLayout(content_layout)
+
+        seek_layout = QHBoxLayout()
+        self.current_time_label = QLabel("00:00:00")
+        self.seek_slider = QSlider(Qt.Horizontal)
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.setEnabled(False)
+        self.seek_slider.setTracking(False)
+        self.seek_slider.setToolTip("Seek through the recording")
+        self.duration_label = QLabel("00:00:00")
+        seek_layout.addWidget(self.current_time_label)
+        seek_layout.addWidget(self.seek_slider, 1)
+        seek_layout.addWidget(self.duration_label)
+        layout.addLayout(seek_layout)
+        self.seek_slider.valueChanged.connect(self._on_seek_value_changed)
+        self.seek_slider.sliderMoved.connect(self._preview_seek_position)
+        self.seek_slider.sliderReleased.connect(self._seek_to_slider_position)
+
+        controls_layout = QHBoxLayout()
+        self.refresh_button = QPushButton("Refresh")
+        self.refresh_button.clicked.connect(self._refresh_recordings)
+        controls_layout.addWidget(self.refresh_button)
+
+        self.delete_button = QPushButton("Delete Selected")
+        self.delete_button.setEnabled(False)
+        self.delete_button.clicked.connect(self._delete_selected)
+        controls_layout.addWidget(self.delete_button)
+
+        self.play_button = QPushButton("Play Selected")
+        self.play_button.setEnabled(False)
+        self.play_button.clicked.connect(self._play_selected)
+        controls_layout.addWidget(self.play_button)
+
+        self.play_pause_button = QPushButton("Pause")
+        self.play_pause_button.setEnabled(False)
+        self.play_pause_button.clicked.connect(self._toggle_playback)
+        controls_layout.addWidget(self.play_pause_button)
+
+        self.reverse_button = QPushButton("Reverse")
+        self.reverse_button.setEnabled(False)
+        self.reverse_button.clicked.connect(self._toggle_direction)
+        controls_layout.addWidget(self.reverse_button)
+
+        self.fast_forward_button = QPushButton("Fast Forward")
+        self.fast_forward_button.setEnabled(False)
+        self.fast_forward_button.clicked.connect(self._toggle_speed)
+        controls_layout.addWidget(self.fast_forward_button)
+
+        self.status_label = QLabel("Loading recordings...")
+        controls_layout.addWidget(self.status_label, 1)
+        layout.addLayout(controls_layout)
+
+        self.frame_timer = QTimer(self)
+        self.frame_timer.timeout.connect(self._display_next_frame)
+
+        self.worker.recordings_updated.connect(self._on_recordings_updated)
+        self.worker.recording_downloaded.connect(self._on_recording_downloaded)
+        self.worker.recording_deleted.connect(self._on_recording_deleted)
+        self.worker.recordings_error.connect(self._on_recordings_error)
+        self.worker.recording_duration_updated.connect(
+            self._on_recording_duration_updated
+        )
+        self.worker.recording_duration_error.connect(
+            self._on_recording_duration_error
+        )
+        self._refresh_recordings()
+
+    def _refresh_recordings(self):
+        if self._busy:
+            return
+        self._busy = True
+        self.refresh_button.setEnabled(False)
+        self._update_selection_buttons()
+        self.status_label.setText("Loading recordings...")
+        threading.Thread(
+            target=self.worker.load_recordings,
+            daemon=True,
+        ).start()
+
+    def _on_recordings_updated(self, recordings):
+        self._busy = False
+        self.refresh_button.setEnabled(True)
+        self.recording_list.clear()
+        for recording in recordings:
+            filename = recording["filename"]
+            item = QListWidgetItem(
+                "{}\n{}".format(filename, recording.get("modified_at", ""))
+            )
+            item.setData(Qt.UserRole, filename)
+            self.recording_list.addItem(item)
+
+        if recordings:
+            self.status_label.setText(
+                "{} recording(s) available".format(len(recordings))
+            )
+        else:
+            self.status_label.setText("No saved recordings")
+        self._update_selection_buttons()
+
+    def _on_selection_changed(self, current, _previous):
+        self._update_selection_buttons()
+
+    def _update_selection_buttons(self):
+        has_selection = self.recording_list.currentItem() is not None
+        self.play_button.setEnabled(has_selection and not self._busy)
+        self.delete_button.setEnabled(has_selection and not self._busy)
+
+    def _delete_selected(self):
+        if self._busy:
+            return
+        item = self.recording_list.currentItem()
+        if item is None:
+            return
+
+        filename = item.data(Qt.UserRole)
+        confirmation = QMessageBox.question(
+            self,
+            "Delete Recording",
+            "Delete {}?".format(filename),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if confirmation != QMessageBox.Yes:
+            return
+
+        self._busy = True
+        self.refresh_button.setEnabled(False)
+        self._update_selection_buttons()
+        self.status_label.setText("Deleting {}...".format(filename))
+        threading.Thread(
+            target=self.worker.delete_recording,
+            args=(filename,),
+            daemon=True,
+        ).start()
+
+    def _on_recording_deleted(self, filename):
+        self._busy = False
+        cached_path = self._downloaded_files.pop(filename, None)
+        if cached_path and self._current_video_path == cached_path:
+            self._stop_playback()
+            self._reset_timeline()
+            self.video_widget.setText("Select a recording to play")
+        self._refresh_recordings()
+
+    def _play_selected(self):
+        if self._busy:
+            return
+        item = self.recording_list.currentItem()
+        if item is None:
+            return
+
+        filename = item.data(Qt.UserRole)
+        cached_path = self._downloaded_files.get(filename)
+        if cached_path and os.path.isfile(cached_path):
+            self._play_file(cached_path)
+            return
+
+        download_path = os.path.join(self._temp_dir.name, filename)
+        self._busy = True
+        self._downloading = True
+        self.refresh_button.setEnabled(False)
+        self.play_button.setEnabled(False)
+        self.status_label.setText("Downloading {}...".format(filename))
+        threading.Thread(
+            target=self.worker.download_recording,
+            args=(filename, download_path),
+            daemon=True,
+        ).start()
+
+    def _on_recording_downloaded(self, filename, path):
+        self._busy = False
+        self._downloading = False
+        self.refresh_button.setEnabled(True)
+        self._update_selection_buttons()
+        self._downloaded_files[filename] = path
+        self._play_file(path)
+
+    def _play_file(self, path):
+        self._stop_playback()
+        self._reset_timeline()
+        try:
+            metadata, frames = open_video_frames(path)
+            width, height = metadata["size"]
+            fps = float(metadata["fps"])
+            if width <= 0 or height <= 0 or fps <= 0:
+                raise RuntimeError("The recording has invalid video metadata.")
+
+            self._frame_iterator = frames
+            self._frame_size = (width, height)
+            self._frame_interval_ms = max(1, int(1000 / fps))
+            self._frame_rate = fps
+            self._frame_index = -1
+            self._current_video_path = path
+            duration = float(metadata.get("duration", 0) or 0)
+            if duration > 0:
+                self._set_recording_duration(
+                    path,
+                    max(1, int(round(duration * fps))),
+                )
+            if not self._display_next_frame():
+                return
+            self.frame_timer.start(self._playback_interval())
+        except Exception as error:
+            self._stop_playback()
+            self.video_widget.setText("Unable to decode this recording")
+            self.status_label.setText("Playback error: {}".format(error))
+            return
+
+        self.play_pause_button.setEnabled(True)
+        self.reverse_button.setEnabled(True)
+        self.fast_forward_button.setEnabled(True)
+        self.status_label.setText("Playing {}".format(os.path.basename(path)))
+        if self._frame_count == 0:
+            count_thread = threading.Thread(
+                target=self.worker.count_recording_frames,
+                args=(path,),
+                daemon=True,
+            )
+            self._recording_count_threads.append(count_thread)
+            count_thread.start()
+
+    def _toggle_playback(self):
+        if self.frame_timer.isActive():
+            self.frame_timer.stop()
+            self.play_pause_button.setText("Resume")
+        else:
+            if self._frame_iterator is not None:
+                self.frame_timer.start(self._playback_interval())
+                self.play_pause_button.setText("Pause")
+
+    def _toggle_direction(self):
+        if self._current_video_path is None or self._frame_index < 0:
+            return
+
+        new_direction = -self._playback_direction
+        next_frame_index = self._frame_index + new_direction
+        if next_frame_index < 0:
+            self.status_label.setText("Already at the beginning of the recording")
+            return
+
+        was_playing = self.frame_timer.isActive()
+        self.frame_timer.stop()
+        try:
+            if self._frame_iterator is not None:
+                close = getattr(self._frame_iterator, "close", None)
+                if close is not None:
+                    close()
+
+            metadata, frames = open_video_frames(
+                self._current_video_path,
+                frame_index=next_frame_index,
+                reverse=new_direction < 0,
+            )
+            width, height = metadata["size"]
+            self._frame_iterator = frames
+            self._frame_size = (width, height)
+            self._playback_direction = new_direction
+            if self._display_next_frame() and was_playing:
+                self.frame_timer.start(self._playback_interval())
+        except Exception as error:
+            self._stop_playback()
+            self.video_widget.setText("Unable to decode this recording")
+            self.status_label.setText("Playback error: {}".format(error))
+
+        self.reverse_button.setText(
+            "Forward" if self._playback_direction < 0 else "Reverse"
+        )
+
+    def _toggle_speed(self):
+        self._playback_speed = 1 if self._playback_speed == 2 else 2
+        self.fast_forward_button.setText(
+            "Normal Speed" if self._playback_speed == 2 else "Fast Forward"
+        )
+        if self.frame_timer.isActive():
+            self.frame_timer.start(self._playback_interval())
+
+    def _playback_interval(self):
+        return max(1, int(self._frame_interval_ms / self._playback_speed))
+
+    @staticmethod
+    def _format_playback_time(seconds):
+        total_seconds = max(0, int(seconds))
+        hours, remainder = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return "{:02d}:{:02d}:{:02d}".format(hours, minutes, seconds)
+
+    def _reset_timeline(self):
+        self._frame_count = 0
+        self.seek_slider.setEnabled(False)
+        self._updating_seek_slider = True
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.setValue(0)
+        self._updating_seek_slider = False
+        self.current_time_label.setText("00:00:00")
+        self.duration_label.setText("00:00:00")
+
+    def _set_recording_duration(self, path, frame_count):
+        if path != self._current_video_path or frame_count <= 0:
+            return
+
+        self._frame_count = frame_count
+        duration = frame_count / self._frame_rate
+        self._updating_seek_slider = True
+        self.seek_slider.setRange(0, frame_count - 1)
+        self.seek_slider.setValue(max(0, self._frame_index))
+        self._updating_seek_slider = False
+        self.seek_slider.setEnabled(frame_count > 1)
+        self.duration_label.setText(self._format_playback_time(duration))
+
+    def _on_recording_duration_updated(self, path, frame_count):
+        self._set_recording_duration(path, frame_count)
+
+    def _on_recording_duration_error(self, path, error):
+        if path == self._current_video_path:
+            self.status_label.setText(
+                "Unable to determine video duration: {}".format(error)
+            )
+
+    def _on_seek_value_changed(self, frame_index):
+        self._preview_seek_position(frame_index)
+        if self._updating_seek_slider or self.seek_slider.isSliderDown():
+            return
+        self._seek_to_frame(frame_index)
+
+    def _preview_seek_position(self, frame_index):
+        if self._frame_rate > 0:
+            self.current_time_label.setText(
+                self._format_playback_time(frame_index / self._frame_rate)
+            )
+
+    def _seek_to_slider_position(self):
+        self._seek_to_frame(self.seek_slider.value())
+
+    def _seek_to_frame(self, frame_index):
+        if (
+            self._current_video_path is None
+            or self._frame_iterator is None
+            or self._frame_count <= 0
+        ):
+            return
+
+        frame_index = min(max(0, frame_index), self._frame_count - 1)
+        if frame_index == self._frame_index:
+            return
+
+        was_playing = self.frame_timer.isActive()
+        self.frame_timer.stop()
+        try:
+            if self._frame_iterator is not None:
+                close = getattr(self._frame_iterator, "close", None)
+                if close is not None:
+                    close()
+
+            metadata, frames = open_video_frames(
+                self._current_video_path,
+                frame_index=frame_index,
+                reverse=self._playback_direction < 0,
+            )
+            self._frame_iterator = frames
+            self._frame_size = metadata["size"]
+            self._frame_index = frame_index - self._playback_direction
+            if self._display_next_frame() and was_playing:
+                self.frame_timer.start(self._playback_interval())
+        except Exception as error:
+            self._stop_playback()
+            self.video_widget.setText("Unable to decode this recording")
+            self.status_label.setText("Playback error: {}".format(error))
+
+    def _display_next_frame(self):
+        if self._frame_iterator is None:
+            return False
+
+        try:
+            frame = next(self._frame_iterator)
+            self._frame_index += self._playback_direction
+            width, height = self._frame_size
+            if len(frame) != width * height * 3:
+                raise RuntimeError("FFmpeg returned an incomplete video frame.")
+        except StopIteration:
+            reached_start = self._playback_direction < 0
+            self._stop_playback()
+            self.play_pause_button.setEnabled(False)
+            self.play_pause_button.setText("Play")
+            self.status_label.setText(
+                "Playback reached the beginning"
+                if reached_start else "Playback complete"
+            )
+            return False
+        except Exception as error:
+            self._stop_playback()
+            self.play_pause_button.setEnabled(False)
+            self.video_widget.setText("Unable to decode this recording")
+            self.status_label.setText("Playback error: {}".format(error))
+            return False
+
+        image = QImage(
+            frame,
+            width,
+            height,
+            width * 3,
+            QImage.Format_RGB888,
+        ).copy()
+        self._updating_seek_slider = True
+        if self._frame_count > 0:
+            self.seek_slider.setValue(
+                min(max(0, self._frame_index), self._frame_count - 1)
+            )
+        self.current_time_label.setText(
+            self._format_playback_time(self._frame_index / self._frame_rate)
+        )
+        self._updating_seek_slider = False
+        pixmap = QPixmap.fromImage(image)
+        self.video_widget.setPixmap(pixmap.scaled(
+            self.video_widget.size(),
+            Qt.KeepAspectRatio,
+            Qt.SmoothTransformation,
+        ))
+        return True
+
+    def _stop_playback(self):
+        self.frame_timer.stop()
+        if self._frame_iterator is not None:
+            close = getattr(self._frame_iterator, "close", None)
+            if close is not None:
+                close()
+        self._frame_iterator = None
+        self._frame_size = None
+        self._frame_index = -1
+        self._frame_rate = 0.0
+        self._playback_direction = 1
+        self._playback_speed = 1
+        self._current_video_path = None
+        self.play_pause_button.setText("Pause")
+        self.reverse_button.setText("Reverse")
+        self.fast_forward_button.setText("Fast Forward")
+        self.play_pause_button.setEnabled(False)
+        self.reverse_button.setEnabled(False)
+        self.fast_forward_button.setEnabled(False)
+        self.seek_slider.setEnabled(False)
+
+    def _on_recordings_error(self, message):
+        self._busy = False
+        self._downloading = False
+        self.refresh_button.setEnabled(True)
+        self._update_selection_buttons()
+        self.status_label.setText(message)
+
+    @staticmethod
+    def _cleanup_temp_dir_after_threads(temp_dir, threads):
+        for thread in threads:
+            thread.join()
+        temp_dir.cleanup()
+
+    def closeEvent(self, event):
+        if self._downloading:
+            self.status_label.setText("Wait for the recording download to finish.")
+            event.ignore()
+            return
+
+        self._stop_playback()
+        active_threads = [
+            thread
+            for thread in self._recording_count_threads
+            if thread.is_alive()
+        ]
+        if active_threads:
+            threading.Thread(
+                target=self._cleanup_temp_dir_after_threads,
+                args=(self._temp_dir, active_threads),
+                daemon=True,
+            ).start()
+        else:
+            self._temp_dir.cleanup()
+        event.accept()
 
 
 class MainWindow(QMainWindow):
@@ -180,6 +739,10 @@ class MainWindow(QMainWindow):
         refresh_button = QPushButton("Refresh")
         refresh_button.clicked.connect(self._on_refresh_clicked)
         button_layout.addWidget(refresh_button)
+
+        recordings_button = QPushButton("Recorded Videos")
+        recordings_button.clicked.connect(self._on_recordings_clicked)
+        button_layout.addWidget(recordings_button)
 
         self.pause_recording_button = QPushButton("Not actively recording")
         self.pause_recording_button.setObjectName("successButton")
@@ -373,6 +936,14 @@ class MainWindow(QMainWindow):
         
         thread = threading.Thread(target=refresh, daemon=True)
         thread.start()
+
+    def _on_recordings_clicked(self):
+        """Open the saved recordings browser."""
+        if not self.worker:
+            QMessageBox.warning(self, "Not Connected", "Not connected to server")
+            return
+        dialog = RecordingsDialog(self.worker, self)
+        dialog.exec_()
 
     def _on_pause_recording_clicked(self):
         """Disable or re-enable motion-triggered recordings."""

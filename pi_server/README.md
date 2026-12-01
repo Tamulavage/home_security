@@ -41,21 +41,32 @@ This Flask server runs on a Raspberry Pi Zero 2 and exposes secure endpoints for
 - `GET /temperature` - current temperature and humidity
 - `GET /motion` - current motion state
 - `GET /video_feed` - MJPEG camera stream
+- `GET /recordings` - list saved motion recordings, newest first
+- `GET /recordings/<filename>` - view a saved H.264 motion recording
+- `DELETE /recordings/<filename>` - delete a saved H.264 motion recording
 - `POST /recording/disable` - disable motion-triggered recordings until re-enabled
 - `POST /recording/enable` - re-enable motion-triggered recordings
 
 ### Authentication
 
-All endpoints require either the `X-API-KEY` header or `api_key` query parameter matching `PI_SERVER_API_KEY`.
+All endpoints except `GET /health` require either the `X-API-KEY` header or
+`api_key` query parameter matching `PI_SERVER_API_KEY`.
 
 ### Motion recordings
 
-Each motion event creates a new `.h264` file in `pi_server/recordings/`. Set
-`RECORDINGS_DIR` to change the output directory. Recordings stop when motion
-clears. The MJPEG feed continues while recording: Picamera2 encodes the camera
-stream from a half-resolution secondary stream, while H.264 recording uses the
-full-resolution main stream. The live preview encodes every other camera frame
-to reduce load on the Pi.
+Each motion event creates a new `.h264` file in `/media/david/` by default. The
+`RECORDINGS_DIR` variable in `pi_server/config.py` can be overridden with the
+`RECORDINGS_DIR` environment variable to change the output directory.
+Recordings stop when motion clears. The MJPEG feed continues while recording:
+Picamera2 encodes the camera stream from a half-resolution secondary stream,
+while H.264 recording uses the full-resolution main stream. The live preview
+encodes every other camera frame to reduce load on the Pi.
+
+`GET /recordings` returns a `recordings` array containing each recording's
+`filename`, `size_bytes`, UTC `modified_at` timestamp, and relative `url`.
+Request the URL with the API key to view or download the H.264 file. Only
+`motion_*.h264` files are listed, served, and eligible for deletion. Deleting a
+recording that is currently in progress returns `409`.
 
 To disable recording triggers until re-enabled, send an empty JSON payload:
 

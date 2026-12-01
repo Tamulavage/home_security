@@ -4,7 +4,8 @@ Handles authentication, error handling, and data parsing.
 """
 
 import time
-from typing import Dict, Any, Iterator
+from typing import Dict, Any, Iterator, List
+from urllib.parse import quote
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -23,6 +24,15 @@ class AuthenticationError(Exception):
 class CameraDisabledError(Exception):
     """Raised when camera is disabled on the server."""
     pass
+
+
+def _is_recording_filename(filename: str) -> bool:
+    return (
+        filename.startswith("motion_")
+        and filename.endswith(".h264")
+        and "/" not in filename
+        and "\\" not in filename
+    )
 
 
 class SecurityAppClient:
@@ -202,7 +212,97 @@ class SecurityAppClient:
                     
         except requests.RequestException as e:
             raise ConnectionError(f"Failed to get video stream: {e}")
+
+    def get_recordings(self) -> List[Dict[str, Any]]:
+        """List saved motion recordings, newest first."""
+        try:
+            response = self.session.get(
+                f"{self.server_url}/recordings",
+                headers=self._get_headers(),
+                timeout=self.timeout,
+            )
+
+            if response.status_code == 401:
+                raise AuthenticationError("Invalid API key")
+            elif response.status_code != 200:
+                raise ConnectionError(
+                    f"Server returned status {response.status_code}"
+                )
+
+            data = response.json()
+            recordings = data.get("recordings") if isinstance(data, dict) else None
+            if not isinstance(recordings, list) or any(
+                not isinstance(recording, dict)
+                or not isinstance(recording.get("filename"), str)
+                or not _is_recording_filename(recording["filename"])
+                for recording in recordings
+            ):
+                raise ConnectionError("Server returned an invalid recordings list")
+
+            return recordings
+
+        except requests.RequestException as e:
+            raise ConnectionError(f"Failed to get recordings: {e}")
+
+    def download_recording(self, filename: str, destination: str) -> None:
+        """Download a saved motion recording to a local file."""
+        if not _is_recording_filename(filename):
+            raise ValueError("Invalid recording filename")
+
+        try:
+            with self.session.get(
+                f"{self.server_url}/recordings/{quote(filename, safe='')}",
+                headers=self._get_headers(),
+                stream=True,
+                timeout=self.timeout,
+            ) as response:
+                if response.status_code == 401:
+                    raise AuthenticationError("Invalid API key")
+                elif response.status_code == 404:
+                    raise ConnectionError("Recording not found")
+                elif response.status_code != 200:
+                    raise ConnectionError(
+                        f"Server returned status {response.status_code}"
+                    )
+
+                with open(destination, "wb") as recording_file:
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        if chunk:
+                            recording_file.write(chunk)
+
+        except requests.RequestException as e:
+            raise ConnectionError(f"Failed to download recording: {e}")
     
+    def delete_recording(self, filename: str) -> Dict[str, Any]:
+        """Delete a saved motion recording from the server."""
+        if not _is_recording_filename(filename):
+            raise ValueError("Invalid recording filename")
+
+        try:
+            response = self.session.delete(
+                f"{self.server_url}/recordings/{quote(filename, safe='')}",
+                headers=self._get_headers(),
+                timeout=self.timeout,
+            )
+
+            if response.status_code == 401:
+                raise AuthenticationError("Invalid API key")
+            elif response.status_code == 404:
+                raise ConnectionError("Recording not found")
+            elif response.status_code == 409:
+                raise ConnectionError(
+                    "Cannot delete a recording while it is active"
+                )
+            elif response.status_code != 200:
+                raise ConnectionError(
+                    f"Server returned status {response.status_code}"
+                )
+
+            return response.json()
+
+        except requests.RequestException as e:
+            raise ConnectionError(f"Failed to delete recording: {e}")
+
     def start_camera(self) -> Dict[str, Any]:
         """
         Enable camera on the server.

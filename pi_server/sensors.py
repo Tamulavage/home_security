@@ -66,12 +66,12 @@ class SensorReader:
             if state == GPIO.HIGH:
                 self.motion_detected = True
                 self.last_motion_at = time.time()
-                logger.info("Active motion detected")
+                logger.info("Active Motion Detected")
             else:
                 if self.last_motion_at and (time.time() - self.last_motion_at) > Config.MOTION_RESET_SECONDS:
                     self.motion_detected = False
                     
-                    logger.info("Motion cleared")
+                    logger.info("No Motion Detected")
             time.sleep(10)
 
     def start(self):
